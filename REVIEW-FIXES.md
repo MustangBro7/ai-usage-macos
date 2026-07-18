@@ -1,0 +1,92 @@
+# Senior review — required fixes (round 2)
+
+Apply ALL of the following. After changes, `swift build` AND `swift test` must
+pass on this machine (Command Line Tools toolchain — no Xcode). Do not remove
+existing behavior or coverage; do not log tokens anywhere.
+
+## 1. Tests: convert to XCTest (blocking)
+This machine's toolchain is `/Library/Developer/CommandLineTools` — the
+`Testing` (Swift Testing) module does NOT exist, so `swift test` currently
+fails to compile. Rewrite `Tests/AIUsageTests/ParsingTests.swift` and
+`Tests/AIUsageTests/FormatterTests.swift` as classic XCTest:
+`import XCTest`, `final class …: XCTestCase`, `func test…()`, real
+`XCTAssertEqual/XCTAssertNil/XCTUnwrap` (delete the local shims, `@Suite`,
+`@Test`, `#expect`, `Issue.record`). Async tests become `func test…() async`.
+Keep every existing test case.
+
+## 2. relativeTime for past dates (bug)
+`UsageFormatter.relativeTime(until:)` returns `"in <1m"` for dates in the
+PAST, so stale cached windows render "resets 10:40 pm (in <1m)" forever.
+When `date <= now`, return `"now"`. `resetDescription` then yields
+"resets 10:40 pm (now)". Update `UsageRowView.resetText` accordingly (it can
+keep using UsageFormatter). Add unit tests for a past date and `now == date`.
+
+## 3. SnapshotCache UserDefaults suite collision (bug)
+`UserDefaults(suiteName: "com.abhinav.aiusage")` equals the installed app's
+CFBundleIdentifier — using the main bundle ID as a suite name is unsupported
+and can silently fail when running as the bundled app. Change the suite to
+`"com.abhinav.aiusage.snapshots"`. No migration needed.
+
+## 4. refreshTask leak in AppDelegate (bug)
+In `refresh()`, if the Task exits through `guard !Task.isCancelled, let self
+else { return }`, `refreshTask` is never cleared, permanently blocking future
+refreshes. Restructure so the task always clears `refreshTask` on the main
+actor before it finishes, on every exit path (e.g. fetch results first, then
+`self?.refreshTask = nil` unconditionally before applying results, or use a
+completion pattern). Keep the "don't start a second refresh while one is
+running" behavior.
+
+## 5. Timer starves while menu is open (bug)
+`Timer.scheduledTimer` runs in the default run-loop mode; during menu tracking
+it never fires, so an open menu stops auto-refresh. Create the timer with
+`Timer(timeInterval:repeats:block:)` and add it via
+`RunLoop.main.add(timer, forMode: .common)`.
+
+## 6. Codex 429 parity (consistency bug)
+ClaudeProvider maps 429 → `.rateLimited` with exponential backoff
+(`consecutiveRateLimits`, `retryNotBefore`, honored in `fetch()`).
+CodexProvider maps 429 → offline and has no backoff. Give CodexProvider the
+identical mechanism: 429 → `.rateLimited(lastGood:retryAt:)`, backoff
+60s·2^min(n-1,4), honored at the top of `fetch()` (after auth checks), reset
+on success. Keep 408 → offline. Update
+`testRateLimitedResponsesMapToTemporaryOfflineState` to expect `.rateLimited`
+for Codex too (rename it appropriately).
+
+## 7. Rollout scan efficiency (performance)
+`loadRolloutUsageSync` re-reads and re-parses up to 64 rollout JSONL files
+every 60 s poll. Add memoization inside the CodexProvider actor: a dictionary
+`[path: (mtime: Date, size: Int, parsed: RolloutUsage?)]`; on each poll, only
+read+parse files whose (mtime, size) changed, reuse cached results otherwise,
+and drop cache entries for files no longer listed. Note this moves the
+function's state into the actor (it can stop being `static`; keep the pure
+`parseRolloutEvents` static and tested). Apply the same (mtime, size) skip to
+`refreshLastGoodFromClaudeCodeCache` for `~/.claude.json`.
+
+## 8. Auto-enable Launch at Login on first run (product)
+In `applicationDidFinishLaunching`: if `Bundle.main.bundlePath` ends with
+".app" AND UserDefaults (standard) bool `didAttemptAutoLoginItem` is false,
+call `try? SMAppService.mainApp.register()` and set the flag to true. This
+runs once ever, so a user who later unchecks Launch at Login is never
+re-subscribed. Menu toggle behavior unchanged.
+
+## 9. Icon fallback (robustness)
+`ProviderBrand.icon` can return nil (missing resource bundle). In
+`UsageFormatter.appendStatusSegment` and `ProviderHeaderView`, when the icon
+is nil fall back to the text glyphs "✳" (Claude) / "⬡" (Codex) so the status
+bar always identifies both providers.
+
+## 10. Locale-aware clock times (polish)
+`UsageFormatter.resetDescription`, `statusText` (offline/rate-limited lines),
+and `UsageRowView.resetText` hardcode `h:mm a` with en_US_POSIX, forcing
+12-hour format on 24-hour-clock users. Use a DateFormatter with
+`timeStyle = .short`, `dateStyle = .none`, current locale. Give
+`resetDescription` an injectable `locale: Locale = .current` parameter so a
+test can pin en_US and keep deterministic output; route the other call sites
+through UsageFormatter helpers rather than constructing their own formatters.
+
+## 11. Info.plist completeness (polish)
+Add `CFBundleVersion` = `1` to the plist generated by `scripts/build-app.sh`.
+
+Finish by running `swift build` then `swift test`; iterate until both are
+clean, then run `bash scripts/build-app.sh` to confirm the bundle assembles.
+Print a summary of what changed per item.
